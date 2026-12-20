@@ -1,5 +1,4 @@
 import os
-import json
 import requests
 from datetime import datetime
 
@@ -14,22 +13,18 @@ DEPARTURE_DATE = "2027-01-03"  # Дата вылета
 MAX_PRICE = 5000               # Порог цены в рублях
 CURRENCY = "rub"
 
-STATE_FILE = "last_price.json"
-
-
-def load_last_price():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f).get("price")
-        except Exception:
-            return None
-    return None
-
-
-def save_last_price(price: int):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"price": price, "updated_at": datetime.now().isoformat()}, f)
+# Справочник частых авиакомпаний (можно дополнять)
+AIRLINES = {
+    "SU": "Аэрофлот",
+    "5N": "Smartavia",
+    "FV": "Россия",
+    "DP": "Победа",
+    "UT": "ЮТэйр",
+    "S7": "S7 Airlines",
+    "U6": "Уральские авиалинии",
+    "WZ": "Red Wings",
+    "A4": "Азимут",
+}
 
 
 def search_cheapest_flight():
@@ -40,7 +35,7 @@ def search_cheapest_flight():
         "departure_at": DEPARTURE_DATE,
         "currency": CURRENCY,
         "token": TRAVELPAYOUTS_TOKEN,
-        "limit": 10,
+        "limit": 20,
         "sorting": "price",
         "direct": "false",
         "one_way": "true",
@@ -49,13 +44,16 @@ def search_cheapest_flight():
         r = requests.get(url, params=params, timeout=25)
         r.raise_for_status()
         data = r.json().get("data", [])
-        prices = []
+        offers = []
         for item in data:
             dep = str(item.get("departure_at", ""))
-            # Если API вернул цены за весь месяц — фильтруем нужную дату
             if dep.startswith(DEPARTURE_DATE) and "price" in item:
-                prices.append(item["price"])
-        return min(prices) if prices else None
+                offers.append(item)
+        if not offers:
+            return None
+        # Сортируем по цене и возвращаем самый дешёвый
+        offers.sort(key=lambda x: x["price"])
+        return offers[0]
     except Exception as e:
         print(f"Ошибка запроса к API: {e}")
         return None
@@ -67,38 +65,68 @@ def send_telegram(message: str):
         "chat_id": TELEGRAM_CHAT_ID,
         "text": message,
         "parse_mode": "HTML",
+        "disable_web_page_preview": False,
     }
     r = requests.post(url, json=payload, timeout=20)
     r.raise_for_status()
 
 
+def build_link(link: str) -> str:
+    if not link:
+        return "https://www.aviasales.ru"
+    if link.startswith("http"):
+        return link
+    return "https://www.aviasales.ru" + link
+
+
 def main():
     print(f"[{datetime.now()}] Проверка цен {ORIGIN} → {DESTINATION} на {DEPARTURE_DATE}...")
-    price = search_cheapest_flight()
+    offer = search_cheapest_flight()
 
-    if price is None:
-        print("Билеты на указанную дату не найдены.")
+    if not offer:
+        msg = (
+            f"✈️ <b>Мониторинг билетов {ORIGIN} → {DESTINATION}</b>\n"
+            f"Дата: {DEPARTURE_DATE}\n"
+            f"Билеты на эту дату не найдены."
+        )
+        send_telegram(msg)
+        print("Билеты не найдены, уведомление отправлено.")
         return
 
+    price = offer["price"]
+    airline_code = offer.get("airline", "")
+    airline = AIRLINES.get(airline_code, airline_code)
+    flight_number = f"{airline_code}{offer.get('flight_number', '')}"
+    transfers = offer.get("transfers", 0)
+    transfers_text = "прямой" if transfers == 0 else f"пересадок: {transfers}"
+    dep_at = str(offer.get("departure_at", ""))
+    dep_time = dep_at.split("T")[1][:5] if "T" in dep_at else ""
+    link = build_link(offer.get("link", ""))
+
     print(f"Найдена минимальная цена: {price} ₽ (порог: {MAX_PRICE} ₽)")
-    last_price = load_last_price()
 
     if price <= MAX_PRICE:
-        if last_price != price:
-            message = (
-                f"✈️ <b>Найден билет!</b>\n"
-                f"Маршрут: {ORIGIN} → {DESTINATION}\n"
-                f"Дата: {DEPARTURE_DATE}\n"
-                f"Цена: <b>{price} ₽</b>\n"
-                f"Порог: {MAX_PRICE} ₽"
-            )
-            send_telegram(message)
-            save_last_price(price)
-            print("Уведомление отправлено в Telegram.")
-        else:
-            print("Цена не изменилась с прошлой проверки.")
+        msg = (
+            f"🔥 <b>Найдена цена ниже порога!</b>\n\n"
+            f"Маршрут: {ORIGIN} → {DESTINATION}\n"
+            f"Дата: {DEPARTURE_DATE}\n"
+            f"Цена: <b>{price} ₽</b> (порог: {MAX_PRICE} ₽)\n\n"
+            f"Авиакомпания: {airline} ({airline_code})\n"
+            f"Рейс: {flight_number}\n"
+            f"Пересадки: {transfers_text}\n"
+            f"Вылет: {dep_time}\n"
+            f"🔗 <a href=\"{link}\">Открыть на Aviasales</a>"
+        )
     else:
-        print("Цена выше порога — уведомление не отправляется.")
+        msg = (
+            f"✈️ <b>Мониторинг билетов {ORIGIN} → {DESTINATION}</b>\n"
+            f"Дата: {DEPARTURE_DATE}\n"
+            f"Минимальная цена сейчас: <b>{price} ₽</b>\n"
+            f"Порог: {MAX_PRICE} ₽ (цена пока выше порога)."
+        )
+
+    send_telegram(msg)
+    print("Уведомление отправлено в Telegram.")
 
 
 if __name__ == "__main__":
